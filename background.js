@@ -75,6 +75,42 @@ async function openWindow(requested) {
   return created.id;
 }
 
+/* ---------- 跟随浏览器主窗口关闭 ----------
+ * 独立窗口算一个普通窗口，关掉浏览器主窗口后 Firefox 认为还有窗口存在，
+ * 于是进程不退出、书签窗口孤零零留着。这里在任意窗口移除后检查是否还有
+ * 浏览器主窗口（normal），没有就一并关掉我们的窗口，让 Firefox 正常退出。
+ */
+async function closeIfNoBrowserWindow() {
+  let normalWindows;
+  try {
+    normalWindows = await browser.windows.getAll({ windowTypes: ['normal'] });
+  } catch (error) {
+    return;
+  }
+  if (normalWindows.length > 0) return;
+
+  let ours;
+  try {
+    ours = await getOurWindows();
+  } catch (error) {
+    return;
+  }
+  for (const win of ours) {
+    try {
+      await browser.windows.remove(win.id);
+    } catch (error) {
+      console.error('[Bookmark] 关闭书签窗口失败:', error);
+    }
+  }
+}
+
+browser.windows.onRemoved.addListener(() => {
+  // 等窗口列表落定再判断，避免读到移除前的快照
+  setTimeout(() => {
+    closeIfNoBrowserWindow().catch(() => {});
+  }, 120);
+});
+
 /* ---------- 点击工具栏图标 ---------- */
 
 browser.browserAction.onClicked.addListener(() => {
