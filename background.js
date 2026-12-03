@@ -62,6 +62,7 @@ async function openWindow(requested) {
       updates.state = 'normal';
     }
     await browser.windows.update(win.id, updates);
+    startBoundsWatch();
     return win.id;
   }
 
@@ -72,7 +73,81 @@ async function openWindow(requested) {
     height: size.height,
     allowScriptsToClose: true
   });
+  startBoundsWatch();
   return created.id;
+}
+
+/* ---------- 记住浏览器主窗口的几何 ----------
+ * Firefox 在每个 browser.xhtml 窗口卸载时都会把它的几何写进 xulstore.json 的
+ * main-window 条目，后写覆盖先写。书签窗口是最后关的那个，于是下次启动主窗口
+ * 会变成书签窗口的大小。关闭书签窗口前先把它摆回主窗口的位置和尺寸，
+ * 写进去的就是主窗口的值。
+ *
+ * Firefox 没有 windows.onBoundsChanged，靠「切换焦点时补记」加「书签窗口存在
+ * 期间低频轮询」两路来跟上主窗口的最新几何；按窗口 ID 存，最后关掉的那个窗口
+ * 的几何才是要写回去的值。
+ */
+const normalBounds = new Map();
+let lastClosedNormal = null;
+let boundsTimer = null;
+
+function rememberWindows(wins) {
+  for (const win of wins) {
+    if (!win || win.type !== 'normal' || win.state === 'minimized') continue;
+    if (!(win.width > 0 && win.height > 0)) continue;
+    normalBounds.set(win.id, {
+      left: win.left,
+      top: win.top,
+      width: win.width,
+      height: win.height
+    });
+  }
+}
+
+function refreshNormalBounds() {
+  browser.windows.getAll({ windowTypes: ['normal'] }).then(rememberWindows).catch(() => {});
+}
+
+function startBoundsWatch() {
+  if (boundsTimer !== null) return;
+  refreshNormalBounds();
+  boundsTimer = setInterval(refreshNormalBounds, 300);
+}
+
+function stopBoundsWatch() {
+  if (boundsTimer === null) return;
+  clearInterval(boundsTimer);
+  boundsTimer = null;
+}
+
+browser.windows.onFocusChanged.addListener((windowId) => {
+  if (windowId === browser.windows.WINDOW_ID_NONE || windowId < 0) return;
+  refreshNormalBounds();
+});
+
+function boundsToRestore() {
+  if (lastClosedNormal) return lastClosedNormal;
+  let latest = null;
+  for (const bounds of normalBounds.values()) latest = bounds;
+  return latest;
+}
+
+async function restoreBoundsBeforeClose(windowId) {
+  const bounds = boundsToRestore();
+  if (!bounds) return;
+  try {
+    // 独立窗口是 popup 类型，拿不到 maximized 状态；主窗口原本最大化时用它的
+    // 屏幕尺寸和位置顶替，重启后主窗口仍铺满屏幕，只是不再是最大化状态。
+    await browser.windows.update(windowId, {
+      left: bounds.left,
+      top: bounds.top,
+      width: bounds.width,
+      height: bounds.height,
+      state: 'normal'
+    });
+  } catch (error) {
+    console.error('[Bookmark] 还原窗口几何失败:', error);
+  }
 }
 
 /* ---------- 跟随浏览器主窗口关闭 ----------
@@ -80,36 +155,53 @@ async function openWindow(requested) {
  * 于是进程不退出、书签窗口孤零零留着。这里在任意窗口移除后检查是否还有
  * 浏览器主窗口（normal），没有就一并关掉我们的窗口，让 Firefox 正常退出。
  */
-async function closeIfNoBrowserWindow() {
-  let normalWindows;
-  try {
-    normalWindows = await browser.windows.getAll({ windowTypes: ['normal'] });
-  } catch (error) {
-    return;
-  }
-  if (normalWindows.length > 0) return;
-
+async function syncWindowState() {
   let ours;
   try {
     ours = await getOurWindows();
   } catch (error) {
     return;
   }
+  if (ours.length === 0) {
+    stopBoundsWatch();
+    return;
+  }
+
+  let normalWindows;
+  try {
+    normalWindows = await browser.windows.getAll({ windowTypes: ['normal'] });
+  } catch (error) {
+    return;
+  }
+  if (normalWindows.length > 0) {
+    rememberWindows(normalWindows);
+    startBoundsWatch();
+    return;
+  }
+
   for (const win of ours) {
+    await restoreBoundsBeforeClose(win.id);
     try {
       await browser.windows.remove(win.id);
     } catch (error) {
       console.error('[Bookmark] 关闭书签窗口失败:', error);
     }
   }
+  stopBoundsWatch();
 }
 
-browser.windows.onRemoved.addListener(() => {
+browser.windows.onRemoved.addListener((windowId) => {
+  if (normalBounds.has(windowId)) {
+    lastClosedNormal = normalBounds.get(windowId);
+    normalBounds.delete(windowId);
+  }
   // 等窗口列表落定再判断，避免读到移除前的快照
   setTimeout(() => {
-    closeIfNoBrowserWindow().catch(() => {});
+    syncWindowState().catch(() => {});
   }, 120);
 });
+
+syncWindowState().catch(() => {});
 
 /* ---------- 点击工具栏图标 ---------- */
 
